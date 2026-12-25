@@ -1,13 +1,13 @@
 --[[
 =====================================================================
-    EXYR v2.0  (build 2)  -  Roblox executor script
+    EXYR v2.1  (build 3)  -  Roblox executor script
     Tabs: Aimbot | Silent Aim | ESP | Exploits | Misc | Configs
     Menu: RIGHT SHIFT      Themes: Gray / Blue / Red / Green
 =====================================================================
 ]]
 
 --[[
-    EXYR v2.0 - Part 1/5
+    EXYR v2.1 - Part 1/5
     Core state, config, 2D drawing layer (native Drawing + GUI fallback),
     targeting, camera aimbot, silent aim / magic bullet / no spread hook,
     no recoil, spinbot, keybinds.
@@ -25,6 +25,16 @@ local Stats            = game:GetService("Stats")
 
 local LocalPlayer = Players.LocalPlayer
 local mouse = LocalPlayer:GetMouse()
+
+-- If this executor/script is re-executed without a game restart, tear down
+-- the previous EXYR instance first (camera bind, hook, GUI, mouse state).
+pcall(function()
+    if type(getgenv) ~= "function" then return end
+    local old = getgenv().EXYR
+    if type(old) == "table" and type(old.unload) == "function" then
+        old.unload()
+    end
+end)
 
 local CC = {}
 CC.conns = {}
@@ -487,13 +497,48 @@ local function isVisible(targetPart, targetChar)
     local lc = LocalPlayer.Character
     if lc then filter[#filter + 1] = lc end
     if targetChar then filter[#filter + 1] = targetChar end
-    params.FilterDescendantsInstances = filter
+    -- First-person games often parent the weapon viewmodel / arms to the
+    -- camera; without this filter every visibility ray hits the viewmodel
+    -- and no target is ever considered visible.
+    filter[#filter + 1] = cam
 
-    local ok, hit = pcall(function()
-        return Workspace:Raycast(origin, dir, params)
-    end)
-    if not ok then return false end
-    return hit == nil
+    -- Skip hits that are clearly first-person props / invisible blockers
+    -- sitting right in front of the camera, then cast again without them.
+    for attempt = 1, 4 do
+        params.FilterDescendantsInstances = filter
+        local ok, hit = pcall(function()
+            return Workspace:Raycast(origin, dir, params)
+        end)
+        if not ok then return false end
+        if hit == nil then return true end
+        if attempt >= 4 then return false end
+
+        -- Mock/odd raycast results without Instance are treated as a wall.
+        local inst, pos = nil, nil
+        pcall(function()
+            inst = hit.Instance
+            pos = hit.Position
+        end)
+        if inst == nil or pos == nil then return false end
+
+        -- Skip first-person viewmodel pieces that slipped past the filter
+        -- (unanchored / non-colliding parts right in front of the camera or
+        -- invisible blockers). Real walls are anchored and solid, so they
+        -- still block visibility.
+        local nearOrigin = (pos - origin).Magnitude < 8
+        local skip = false
+        pcall(function()
+            local ghost = inst.Transparency >= 0.99 and inst.CanCollide == false
+            local viewmodel = nearOrigin and (inst.Anchored == false or inst.CanCollide == false)
+            skip = ghost or viewmodel
+        end)
+        if skip then
+            filter[#filter + 1] = inst
+        else
+            return false
+        end
+    end
+    return false
 end
 CC.isVisible = isVisible
 
@@ -505,7 +550,22 @@ local function getMouseHitPos()
 end
 CC.getMouseHitPos = getMouseHitPos
 
+-- Find a body part even on custom rigs (direct child first, then nested).
+local function findBodyPart(char, name)
+    if not char or type(name) ~= "string" or name == "" then return nil end
+    local ok, p = pcall(function() return char:FindFirstChild(name) end)
+    if ok and p ~= nil and p:IsA("BasePart") then return p end
+    local ok2, p2 = pcall(function() return char:FindFirstChild(name, true) end)
+    if ok2 and p2 ~= nil and p2:IsA("BasePart") then return p2 end
+    return nil
+end
+CC.findBodyPart = findBodyPart
+
+local TARGET_FALLBACK_PARTS = { "HumanoidRootPart", "Head", "UpperTorso", "Torso", "LowerTorso" }
+
 -- Nearest valid target to the screen center inside the FOV radius.
+-- Uses the configured part when it is on screen / inside the FOV and falls
+-- back to the root/torso when that part is off screen or hidden.
 local function getTarget(settings)
     local cam = Workspace.CurrentCamera
     if not cam then return nil end
@@ -514,6 +574,7 @@ local function getTarget(settings)
     local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
     local camPos = cam.CFrame.Position
     local myTeam = LocalPlayer.Team
+    local fov = tonumber(settings.FOV) or 140
 
     local bestPart, bestPlr, bestScore = nil, nil, math.huge
     for _, plr in ipairs(Players:GetPlayers()) do
@@ -522,23 +583,38 @@ local function getTarget(settings)
             if not sameTeam then
                 local char = characterAlive(plr)
                 if char then
-                    local part = char:FindFirstChild(settings.Part)
-                    if not (part and part:IsA("BasePart")) then
-                        part = char:FindFirstChild("HumanoidRootPart")
-                    end
-                    if part and part:IsA("BasePart") then
+                    local function screenScore(part)
+                        if part == nil or not part:IsA("BasePart") then return nil end
                         local wp = part.Position
-                        if (wp - camPos).Magnitude <= settings.MaxDist then
-                            local sp, onScreen = cam:WorldToViewportPoint(wp)
-                            if onScreen and sp.Z > 0 then
-                                local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
-                                if d <= settings.FOV and d < bestScore then
-                                    if (not settings.Visible) or isVisible(part, char) then
-                                        bestPart, bestPlr, bestScore = part, plr, d
-                                    end
+                        if (wp - camPos).Magnitude > settings.MaxDist then return nil end
+                        local sp, onScreen = cam:WorldToViewportPoint(wp)
+                        if not onScreen or sp.Z <= 0 then return nil end
+                        local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                        if d > fov then return nil end
+                        if settings.Visible and not isVisible(part, char) then return nil end
+                        return d
+                    end
+
+                    local primary = findBodyPart(char, settings.Part)
+                    local chosen, chosenD = nil, nil
+                    if primary ~= nil then
+                        chosenD = screenScore(primary)
+                        if chosenD ~= nil then chosen = primary end
+                    end
+                    if chosen == nil then
+                        for _, fbName in ipairs(TARGET_FALLBACK_PARTS) do
+                            local p = findBodyPart(char, fbName)
+                            if p ~= nil and p ~= primary then
+                                local d = screenScore(p)
+                                if d ~= nil then
+                                    chosen, chosenD = p, d
+                                    break
                                 end
                             end
                         end
+                    end
+                    if chosen ~= nil and chosenD < bestScore then
+                        bestPart, bestPlr, bestScore = chosen, plr, chosenD
                     end
                 end
             end
@@ -609,33 +685,104 @@ CC.drawResetHooks[#CC.drawResetHooks + 1] = function()
 end
 
 -- ============================================================
--- CAMERA-BOUND STEP (aimbot + no recoil)
--- Runs AFTER the default Roblox camera module updated the camera,
--- so camera overwrites from the game cannot cancel the aimbot.
+-- MENU MOUSE FREEDOM
+-- First-person games lock the cursor (MouseBehavior.LockCenter,
+-- icon hidden) every frame; a locked cursor in the screen centre
+-- makes the whole injected menu unclickable. While the menu is
+-- open we force a normal visible cursor and restore the game's
+-- own setting once it is hidden again.
+-- ============================================================
+local menuMouseActive = false
+local savedMouseBehavior, savedMouseIcon = nil, nil
+
+function CC.restoreMenuMouse()
+    if not menuMouseActive then return end
+    menuMouseActive = false
+    if savedMouseBehavior ~= nil then
+        pcall(function() UserInputService.MouseBehavior = savedMouseBehavior end)
+    end
+    if savedMouseIcon ~= nil then
+        pcall(function() UserInputService.MouseIconEnabled = savedMouseIcon end)
+    end
+    savedMouseBehavior, savedMouseIcon = nil, nil
+end
+
+local function updateMenuMouse()
+    if CC.unloaded then return end
+    local open = CC.gui ~= nil and CC.gui.Enabled == true
+    if open then
+        if not menuMouseActive then
+            menuMouseActive = true
+            local okB, mb = pcall(function() return UserInputService.MouseBehavior end)
+            if okB then savedMouseBehavior = mb end
+            local okI, mi = pcall(function() return UserInputService.MouseIconEnabled end)
+            if okI then savedMouseIcon = mi end
+        end
+        pcall(function()
+            if UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default then
+                UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+            end
+        end)
+        pcall(function()
+            if UserInputService.MouseIconEnabled ~= true then
+                UserInputService.MouseIconEnabled = true
+            end
+        end)
+    else
+        CC.restoreMenuMouse()
+    end
+end
+
+-- ============================================================
+-- CAMERA-BOUND STEP (aimbot + no recoil + spinbot)
+-- Bound at the highest render priority (after RenderStepped and after
+-- the default/game camera modules) so camera overwrites from the game
+-- cannot cancel the aimbot. Every call is pcall-guarded: a bad frame
+-- must never break the render step.
 -- ============================================================
 local firing = false
-local recoilRot = nil
 local lastFireAt = -math.huge
+local cleanCamRot = nil
+local updateSpin = nil -- forward declaration, defined in the SPINBOT section
 
 local function markFire()
     lastFireAt = os.clock()
 end
 
+local function isFireButtonDown()
+    local ok, down = pcall(function()
+        return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+    end)
+    return ok and down == true
+end
+
 local function onCameraFrame(dt)
+    updateMenuMouse()
     if CC.unloaded then return end
+
     local cam = Workspace.CurrentCamera
     if not cam then return end
 
-    if Config.Exploits.NoRecoil and firing and recoilRot ~= nil then
-        local cf = cam.CFrame
-        cam.CFrame = CFrame.new(cf.Position) * recoilRot
+    local camCF = cam.CFrame
+
+    -- Track the last recoil-free camera rotation every frame (independent of
+    -- when NoRecoil was switched on). While the trigger is down, No Recoil
+    -- holds that rotation, cancelling even the first recoil kick.
+    local menuOpen = CC.gui ~= nil and CC.gui.Enabled == true
+    local shooting = (not menuOpen) and (firing or isFireButtonDown())
+    if shooting then
+        if Config.Exploits.NoRecoil and cleanCamRot ~= nil then
+            camCF = CFrame.new(camCF.Position) * cleanCamRot
+            cam.CFrame = camCF
+        end
+    else
+        cleanCamRot = camCF.Rotation
     end
 
     local s = Config.Aim
     if not s.Enabled then return end
     local part = getTarget(s)
     if not part then return end
-    local camCF = cam.CFrame
     local desired = CFrame.lookAt(camCF.Position, part.Position)
     local smooth = math.clamp(tonumber(s.Smooth) or 0, 0, 100)
     if smooth <= 1 then
@@ -650,14 +797,39 @@ end
 
 local camBindName = "EXYR_CAM_" .. rndHex(8)
 local camBound = false
+local lastCamWrite = nil
+local function camStep(dt)
+    local ok, err = pcall(onCameraFrame, dt)
+    if not ok then CC.camError = tostring(err) end
+    local cam = Workspace.CurrentCamera
+    if cam then
+        local okR, cf = pcall(function() return cam.CFrame end)
+        if okR then lastCamWrite = cf end
+    end
+end
 do
-    local ok = pcall(function()
-        RunService:BindToRenderStep(camBindName, Enum.RenderPriority.Camera.Value + 10, onCameraFrame)
-    end)
-    camBound = ok and true or false
+    -- Highest priority first; step down if the executor/engine rejects an
+    -- out-of-range priority. RenderStepped fallback still runs if all fail.
+    local lastPrio = (Enum.RenderPriority.Last and Enum.RenderPriority.Last.Value) or 2000
+    local camPrio = (Enum.RenderPriority.Camera and Enum.RenderPriority.Camera.Value) or 200
+    local tries = { lastPrio + 1, lastPrio, camPrio + 10 }
+    local seen = {}
+    for _, prio in ipairs(tries) do
+        if not seen[prio] then
+            seen[prio] = true
+            local ok = pcall(function()
+                RunService:BindToRenderStep(camBindName, prio, camStep)
+            end)
+            if ok then
+                camBound = true
+                break
+            end
+        end
+    end
 end
 
 function CC.unbindCamera()
+    CC.restoreMenuMouse()
     if camBound then
         pcall(function() RunService:UnbindFromRenderStep(camBindName) end)
         camBound = false
@@ -686,6 +858,7 @@ local function rewriteFireArgs(...)
     local args = table.pack(...)
     local changed = false
     local silent = Config.Silent
+    local aimCfg = Config.Aim
     local magic = Config.Exploits.Magic == true
     local noSpread = Config.Exploits.NoSpread == true
 
@@ -698,7 +871,7 @@ local function rewriteFireArgs(...)
                     args[i] = 0
                     changed = true
                 end
-            elseif type(v) == "table" then
+            elseif typeof(v) == "table" then
                 for k, nv in pairs(v) do
                     if type(nv) == "number" and nv > 0 and nv < 4 and math.abs(nv - math.floor(nv)) > 1e-5 then
                         v[k] = 0
@@ -709,12 +882,51 @@ local function rewriteFireArgs(...)
         end
     end
 
-    if not (silent.Enabled or magic) then
+    local cam = Workspace.CurrentCamera
+    local camPos = cam and cam.CFrame.Position or nil
+    local camLook = cam and cam.CFrame.LookVector or nil
+
+    -- No Spread on its own: snap direction arguments exactly onto the camera
+    -- look vector so client-side random spread is removed.
+    if noSpread and camLook ~= nil and not (silent.Enabled or aimCfg.Enabled or magic) then
+        local function snapDir(v, depth)
+            local tv = typeof(v)
+            if tv == "Vector3" then
+                local m = v.Magnitude
+                if m > 0.5 and m < 1.6 then return camLook * m, true end
+                return v, false
+            elseif typeof(v) == "table" and depth < MAX_REWRITE_DEPTH then
+                local any = false
+                local copy = nil
+                for k, child in pairs(v) do
+                    local ct = typeof(child)
+                    if ct == "Vector3" or (typeof(child) == "table" and depth + 1 < MAX_REWRITE_DEPTH) then
+                        local nv, ch = snapDir(child, depth + 1)
+                        if ch then
+                            if copy == nil then copy = table.clone(v) end
+                            copy[k] = nv
+                            any = true
+                        end
+                    end
+                end
+                if any then return copy, true end
+            end
+            return v, false
+        end
+        for i = 1, args.n do
+            local nv, ch = snapDir(args[i], 1)
+            if ch then
+                args[i] = nv
+                changed = true
+            end
+        end
         return changed, args
     end
 
-    local cam = Workspace.CurrentCamera
-    local camPos = cam and cam.CFrame.Position or nil
+    if not (silent.Enabled or aimCfg.Enabled or magic) then
+        return changed, args
+    end
+
     local char = LocalPlayer.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     local hrpPos = (hrp and hrp:IsA("BasePart")) and hrp.Position or nil
@@ -740,7 +952,7 @@ local function rewriteFireArgs(...)
             if near(pos, camPos, 8) or near(pos, hrpPos, 8) or near(pos, mp, 48) then
                 found = true
             end
-        elseif type(v) == "table" then
+        elseif typeof(v) == "table" then
             for _, child in pairs(v) do scan(child, depth + 1) end
         end
     end
@@ -751,10 +963,18 @@ local function rewriteFireArgs(...)
     if silent.Enabled then silentPart = getTarget(silent) end
     local magicPart = nil
     if magic then magicPart = getTarget(magicSettings()) end
-    if silentPart == nil and magicPart == nil then return changed, args end
+    -- Aimbot assist for the remote shot: when Silent Aim is not active, aim
+    -- the rewritten shot at the camera aimbot target too. This covers games
+    -- whose own RenderStepped builds the shot from the pre-aimbot camera.
+    local aimPart = nil
+    if aimCfg.Enabled and not silent.Enabled and silentPart == nil and magicPart == nil then
+        aimPart = getTarget(aimCfg)
+    end
+    if silentPart == nil and magicPart == nil and aimPart == nil then return changed, args end
 
     local useMagic = magicPart ~= nil
-    local tp = (useMagic and magicPart or silentPart).Position
+    local chosen = magicPart or silentPart or aimPart
+    local tp = chosen.Position
     local nearTarget = tp
     if camPos ~= nil then
         local away = camPos - tp
@@ -772,8 +992,8 @@ local function rewriteFireArgs(...)
             end
             return v, false
         end
-        -- Shot impact point near the crosshair mouse position.
-        if near(v, mp, 48) then return tp, true end
+        -- Shot impact / aim point near the crosshair mouse position.
+        if near(v, mp, 48) then return useMagic and nearTarget or tp, true end
         -- Magic Bullet: shot origin near the camera / character -> near target (behind walls).
         if useMagic and (near(v, camPos, 8) or near(v, hrpPos, 8)) then
             return nearTarget, true
@@ -804,13 +1024,13 @@ local function rewriteFireArgs(...)
             return rewriteVec(v)
         elseif tv == "CFrame" then
             return rewriteCF(v)
-        elseif type(v) == "table" and depth < MAX_REWRITE_DEPTH then
+        elseif typeof(v) == "table" and depth < MAX_REWRITE_DEPTH then
             -- Clone lazily so caller-owned tables are never mutated in place.
             local any = false
             local copy = nil
             for k, child in pairs(v) do
                 local ct = typeof(child)
-                if ct == "Vector3" or ct == "CFrame" or (type(child) == "table" and depth + 1 < MAX_REWRITE_DEPTH) then
+                if ct == "Vector3" or ct == "CFrame" or (typeof(child) == "table" and depth + 1 < MAX_REWRITE_DEPTH) then
                     local nv, ch = rewriteValue(child, depth + 1)
                     if ch then
                         if copy == nil then copy = table.clone(v) end
@@ -836,10 +1056,24 @@ local function rewriteFireArgs(...)
     return changed, args
 end
 
+local function fireWindowOpen()
+    if firing then return true end
+    if os.clock() - lastFireAt <= 0.4 then return true end
+    -- The game's own InputBegan handler may run before ours and fire the
+    -- remote before lastFireAt is marked; physical button state is already
+    -- down at that point, and it also keeps automatic fire working.
+    return isFireButtonDown()
+end
+
 local function shouldRewrite(method)
     if method ~= "FireServer" and method ~= "InvokeServer" then return false end
-    if os.clock() - lastFireAt > 0.4 then return false end
-    return Config.Silent.Enabled or Config.Exploits.NoSpread or Config.Exploits.Magic
+    -- Never rewrite while the menu is open: clicks on the GUI would look
+    -- like trigger presses (MouseBehavior is unlocked while the menu is up).
+    if CC.gui ~= nil and CC.gui.Enabled == true then return false end
+    local wanted = Config.Silent.Enabled or Config.Aim.Enabled
+        or Config.Exploits.NoSpread or Config.Exploits.Magic
+    if not wanted then return false end
+    return fireWindowOpen()
 end
 
 local function installSilentHook()
@@ -947,12 +1181,12 @@ CC.bindMatches = bindMatches
 table.insert(CC.conns, UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if CC.unloaded then return end
 
-    -- Fire window for the namecall hook (real left clicks only)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 and not gameProcessed then
+    -- Fire window for the namecall hook (real left clicks only, menu closed)
+    local menuOpen = CC.gui ~= nil and CC.gui.Enabled == true
+    if input.UserInputType == Enum.UserInputType.MouseButton1 and not gameProcessed
+        and not menuOpen and not CC.listening then
         firing = true
         markFire()
-        local cam = Workspace.CurrentCamera
-        recoilRot = cam and cam.CFrame.Rotation or nil
     end
 
     if CC.listening then
@@ -999,7 +1233,6 @@ table.insert(CC.conns, UserInputService.InputEnded:Connect(function(input, gameP
     if input.UserInputType == Enum.UserInputType.MouseButton1 then
         local wasFiring = firing
         firing = false
-        recoilRot = nil
         if wasFiring or not gameProcessed then markFire() end
     end
 end))
@@ -1009,7 +1242,26 @@ end))
 -- ============================================================
 table.insert(CC.conns, RunService.RenderStepped:Connect(function(dt)
     if CC.unloaded then return end
+    pcall(updateSpin, dt)
     local cam = Workspace.CurrentCamera
+
+    -- Camera pass: BindToRenderStep at Last+1 already ran it before
+    -- RenderStepped, BUT RenderStepped handlers always execute after all
+    -- BindToRenderStep callbacks. If a game camera script (connected before
+    -- ours) overwrote the camera in RenderStepped, re-apply it here. When
+    -- the camera still holds our value, skip so smoothing is not doubled.
+    local needCam = not camBound
+    if camBound then
+        if cam == nil or lastCamWrite == nil then
+            needCam = true
+        else
+            local okC, cur = pcall(function() return cam.CFrame end)
+            needCam = (not okC) or cur ~= lastCamWrite
+        end
+    end
+    if needCam then camStep(dt) end
+
+    cam = Workspace.CurrentCamera
     if cam then
         pcall(function()
             local center = cam.ViewportSize * 0.5
@@ -1017,14 +1269,12 @@ table.insert(CC.conns, RunService.RenderStepped:Connect(function(dt)
             updateFovSet("Silent", Config.Silent, dt, center)
         end)
     end
-    pcall(updateSpin, dt)
-    if not camBound then pcall(onCameraFrame, dt) end
 end))
 
 installSilentHook()
 
 --[[
-    EXYR v2.0 - Part 2/5
+    EXYR v2.1 - Part 2/5
     ESP (box, R6/R15 skeleton, name, health bar, distance, tracer, team color),
     graphics tweaks (FPS boost, potato graphics, full restore), stats, full unload.
 ]]
@@ -1460,6 +1710,19 @@ function CC.unload()
         pcall(function() CC.gui:Destroy() end)
         CC.gui = nil
     end
+    -- Allow a fresh re-execution to start clean next time.
+    if type(getgenv) == "function" then
+        pcall(function()
+            local env = getgenv()
+            if env.EXYR == CC then env.EXYR = nil end
+        end)
+    end
+end
+
+-- Register this instance so re-executing the script without a game restart
+-- tears down the previous GUI / binds / hooks first (see top of part 1).
+if type(getgenv) == "function" then
+    pcall(function() getgenv().EXYR = CC end)
 end
 
 -- ============================================================
@@ -1488,7 +1751,7 @@ do
 end
 
 --[[
-    EXYR v2.0 - Part 3a/5
+    EXYR v2.1 - Part 3a/5
     Theme engine (Gray / Blue / Red / Green), window shell, sidebar, titlebar,
     snow layer, refresher system and themed widget kit.
 ]]
@@ -1818,7 +2081,7 @@ do
     }, title)
     corner(chip, 5)
     inst("TextLabel", {
-        Text = "v2.0", Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C("leafHi"),
+        Text = "v2.1", Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C("leafHi"),
         BackgroundTransparency = 1, Size = UDim2.new(1, 0, 1, 0), ZIndex = 13,
     }, chip)
 end
@@ -1846,7 +2109,9 @@ end
 -- DROPDOWN POPUP STATE
 -- ============================================================
 local popup = nil
+local popupOwner = nil
 local function closePopup()
+    popupOwner = nil
     if popup then
         local p = popup
         popup = nil
@@ -2115,7 +2380,9 @@ local function addDropdown(parent, label, target, key, options, onChange)
     end
 
     btn.Activated:Connect(function()
-        local wasOpen = popup ~= nil and popup:GetAttribute("owner") == btn
+        -- Instance values are not allowed in Roblox attributes, so track the
+        -- owning button in a local instead of SetAttribute("owner", btn).
+        local wasOpen = popup ~= nil and popupOwner == btn
         closePopup()
         if wasOpen then return end
 
@@ -2129,7 +2396,7 @@ local function addDropdown(parent, label, target, key, options, onChange)
             BackgroundColor3 = C("panel2"), BorderSizePixel = 0, ZIndex = 92, Active = false,
         }, main)
         popup = p
-        p:SetAttribute("owner", btn)
+        popupOwner = btn
         corner(p, 10)
         stroke(p, "gold", 1, 0.3)
         inst("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, p)
@@ -2303,7 +2570,7 @@ addRefresher(applyTabs)
 CC.selectTab = selectTab
 
 --[[
-    EXYR v2.0 - Part 3b/5
+    EXYR v2.1 - Part 3b/5
     Tab contents (Aimbot, Silent Aim, ESP, Exploits, Misc + theme picker),
     config backend (EXYR/configs, share codes), UI render loop.
 ]]
@@ -2926,7 +3193,7 @@ do
 end
 
 --[[
-    EXYR v2.0 - Part 5/5
+    EXYR v2.1 - Part 5/5
     Boot splash + guaranteed menu reveal.
     Every splash step is pcall-guarded: if anything fails (CanvasGroup,
     tweens, ...) the splash is removed and the menu is revealed anyway.
